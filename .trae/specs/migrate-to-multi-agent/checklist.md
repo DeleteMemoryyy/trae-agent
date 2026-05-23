@@ -1,0 +1,6 @@
+- [x] Task Board 数据结构和状态机实现正确，支持并发原子认领。
+- [x] Worker 能够成功返回包含 summary, evidence, diff 等字段的结构化数据。
+- [x] Lead 能够正确解析 Worker 返回的结果并更新任务状态。
+- [x] 多 Worker 能够基于隔离的 Git branch/worktree 并行工作互不干扰。
+- [x] 只有通过自动化测试（Merge Gate）的任务代码才会被合并到主干。
+- [x] 预算控制机制生效，超预算时能正确中断任务并进入失败或降级流程。

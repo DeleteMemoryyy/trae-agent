@@ -1,0 +1,14 @@
+# Tasks
+- [x] Task 1: 引入 Task Board 与状态机
+  - [x] SubTask 1.1: 定义 Task 和 Worker 回传的 JSON 数据结构
+  - [x] SubTask 1.2: 实现基于内存或 DB 的 Task Board，支持原子认领和状态流转
+- [x] Task 2: 改造单 Worker 串行执行闭环
+  - [x] SubTask 2.1: 拆分 Lead 和 Worker 的角色逻辑
+  - [x] SubTask 2.2: 实现 Worker 的结构化回传解析
+  - [x] SubTask 2.3: 跑通 Lead 生成任务 -> Worker 执行 -> 结构化回传 -> Lead 合成 的串行流程
+- [x] Task 3: 实现受控并行与隔离机制
+  - [x] SubTask 3.1: 引入并发 Worker 上限控制
+  - [x] SubTask 3.2: 实现基于 Git branch 或 worktree 的工作区隔离
+- [x] Task 4: 实现 Merge Gate 与预算控制
+  - [x] SubTask 4.1: 实现测试和静态检查的合并门禁
+  - [x] SubTask 4.2: 增加 Worker 执行预算（Token、时间、工具调用次数）与超时降级机制
