@@ -11,6 +11,7 @@ from typing import override
 
 from trae_agent.agent.agent_basics import AgentError, AgentExecution
 from trae_agent.agent.base_agent import BaseAgent
+from trae_agent.agent.runtime import CoordinatorRuntime, WorkerRuntime
 from trae_agent.prompt.agent_prompt import TRAE_AGENT_SYSTEM_PROMPT
 from trae_agent.tools import tools_registry
 from trae_agent.tools.base import Tool, ToolResult
@@ -49,6 +50,7 @@ class TraeAgent(BaseAgent):
         self.base_commit: str | None = None
         self.must_patch: str = "false"
         self.patch_path: str | None = None
+        self._task_extra_args: dict[str, str] = {}
         self.mcp_servers_config: dict[str, MCPServerConfig] | None = (
             trae_agent_config.mcp_servers_config if trae_agent_config.mcp_servers_config else None
         )
@@ -58,6 +60,7 @@ class TraeAgent(BaseAgent):
         self.mcp_tools: list[Tool] = []
         self.mcp_clients: list[MCPClient] = []  # Keep track of MCP clients for cleanup
         self.docker_config = docker_config
+        self._multi_agent_config = trae_agent_config.multi_agent
         super().__init__(
             agent_config=trae_agent_config, docker_config=docker_config, docker_keep=docker_keep
         )
@@ -127,6 +130,7 @@ class TraeAgent(BaseAgent):
             raise AgentError("Project path and issue information are required.")
         if "project_path" not in extra_args:
             raise AgentError("Project path is required")
+        self._task_extra_args = dict(extra_args)
 
         self.project_path = extra_args.get("project_path", "")
         if self.docker_config:
@@ -160,7 +164,9 @@ class TraeAgent(BaseAgent):
         # Finalize trajectory recording if recorder is available
         if self._trajectory_recorder:
             self._trajectory_recorder.finalize_recording(
-                success=execution.success, final_result=execution.final_result
+                success=execution.success,
+                final_result=execution.final_result,
+                metadata=execution.metadata,
             )
 
         if self.patch_path is not None:
@@ -168,6 +174,12 @@ class TraeAgent(BaseAgent):
                 _ = patch_f.write(self.get_git_diff())
 
         return execution
+
+    def create_runtime(self) -> WorkerRuntime | CoordinatorRuntime:
+        """Select the runtime while keeping single-agent execution as the default."""
+        if self._multi_agent_config.enabled:
+            return CoordinatorRuntime(self)
+        return WorkerRuntime(self)
 
     def get_system_prompt(self) -> str:
         """Get the system prompt for TraeAgent."""

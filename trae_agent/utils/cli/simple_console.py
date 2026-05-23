@@ -152,7 +152,52 @@ class SimpleCLIConsole(CLIConsole):
             table.add_row("Input Tokens", str(self.agent_execution.total_tokens.input_tokens))
             table.add_row("Output Tokens", str(self.agent_execution.total_tokens.output_tokens))
 
+        trace_id = self.agent_execution.metadata.get("trace_id")
+        if isinstance(trace_id, str):
+            table.add_row("Trace ID", trace_id)
+        max_parallel_workers = self.agent_execution.metadata.get("max_parallel_workers")
+        if isinstance(max_parallel_workers, int):
+            table.add_row("Max Parallel Workers", str(max_parallel_workers))
+        if self.agent_execution.metadata.get("degraded_to_serial"):
+            table.add_row("Scheduling", "degraded to serial")
+
         self.console.print(table)
+
+        task_events = self.agent_execution.metadata.get("task_events")
+        if isinstance(task_events, list) and task_events:
+            events_table = Table(show_header=True, width=100)
+            events_table.add_column("Task", style="cyan", width=18)
+            events_table.add_column("Worker", style="green", width=14)
+            events_table.add_column("Transition", style="yellow", width=24)
+            events_table.add_column("Message", style="white", width=44)
+            for event in task_events[-8:]:
+                if not isinstance(event, dict):
+                    continue
+                transition = " -> ".join(
+                    value
+                    for value in [
+                        str(event.get("from_status") or ""),
+                        str(event.get("to_status") or ""),
+                    ]
+                    if value
+                ) or str(event.get("event_type") or "")
+                events_table.add_row(
+                    str(event.get("task_id") or "-"),
+                    str(event.get("worker_id") or "-"),
+                    transition,
+                    str(event.get("message") or "-"),
+                )
+            self.console.print(events_table)
+
+        degradation_reasons = self.agent_execution.metadata.get("degradation_reasons")
+        if isinstance(degradation_reasons, list) and degradation_reasons:
+            self.console.print(
+                Panel(
+                    "\n".join(str(reason) for reason in degradation_reasons),
+                    title="Degradation Reasons",
+                    border_style="yellow",
+                )
+            )
 
         # Display final result
         if self.agent_execution.final_result:

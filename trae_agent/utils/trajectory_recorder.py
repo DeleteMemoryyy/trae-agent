@@ -15,6 +15,7 @@ from typing import Any
 
 from trae_agent.tools.base import ToolCall, ToolResult
 from trae_agent.utils.llm_clients.llm_basics import LLMMessage, LLMResponse
+from trae_agent.utils.multi_agent import TaskEvent
 
 
 class TrajectoryRecorder:
@@ -38,6 +39,7 @@ class TrajectoryRecorder:
 
         self.trajectory_data: dict[str, Any] = {
             "task": "",
+            "trace_id": None,
             "start_time": "",
             "end_time": "",
             "provider": "",
@@ -45,6 +47,9 @@ class TrajectoryRecorder:
             "max_steps": 0,
             "llm_interactions": [],
             "agent_steps": [],
+            "task_events": [],
+            "degradation_reasons": [],
+            "multi_agent": {},
             "success": False,
             "final_result": None,
             "execution_time": 0.0,
@@ -195,7 +200,49 @@ class TrajectoryRecorder:
                 break
         self.save_trajectory()
 
-    def finalize_recording(self, success: bool, final_result: str | None = None) -> None:
+    def set_trace_context(
+        self,
+        *,
+        trace_id: str,
+        max_parallel_workers: int,
+        degraded_to_serial: bool = False,
+    ) -> None:
+        self.trajectory_data["trace_id"] = trace_id
+        self.trajectory_data["multi_agent"] = {
+            "max_parallel_workers": max_parallel_workers,
+            "degraded_to_serial": degraded_to_serial,
+        }
+        self.save_trajectory()
+
+    def record_task_event(self, event: TaskEvent) -> None:
+        serialized_event = {
+            "event_type": event.event_type.value,
+            "trace_id": event.trace_id,
+            "task_id": event.task_id,
+            "worker_id": event.worker_id,
+            "from_status": event.from_status.value if event.from_status else None,
+            "to_status": event.to_status.value if event.to_status else None,
+            "message": event.message,
+            "timestamp": event.timestamp,
+            "metadata": dict(event.metadata),
+        }
+        self.trajectory_data["task_events"].append(serialized_event)
+        if event.event_type.value == "degraded" and event.message:
+            self.trajectory_data["degradation_reasons"].append(event.message)
+        self.save_trajectory()
+
+    def record_task_events(self, events: list[TaskEvent]) -> None:
+        self.trajectory_data["task_events"] = []
+        self.trajectory_data["degradation_reasons"] = []
+        for event in events:
+            self.record_task_event(event)
+
+    def finalize_recording(
+        self,
+        success: bool,
+        final_result: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
         """Finalize the trajectory recording.
 
         Args:
@@ -213,6 +260,8 @@ class TrajectoryRecorder:
                 else 0.0,
             }
         )
+        if metadata:
+            self.trajectory_data["execution_metadata"] = metadata
 
         # Save to file
         self.save_trajectory()

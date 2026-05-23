@@ -78,6 +78,9 @@ class Agent:
                 "Trajectory File": self.trajectory_file,
                 "Tools": ", ".join([tool.name for tool in self.agent.tools]),
             }
+            multi_agent_config = getattr(self.agent_config, "multi_agent", None)
+            if multi_agent_config and getattr(multi_agent_config, "enabled", False):
+                task_details["Max Parallel Workers"] = str(multi_agent_config.max_parallel_workers)
             if extra_args:
                 for key, value in extra_args.items():
                     task_details[key.capitalize()] = value

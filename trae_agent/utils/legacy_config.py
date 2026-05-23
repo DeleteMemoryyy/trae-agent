@@ -78,6 +78,7 @@ class LegacyConfig:
     lakeview_config: LakeviewConfig | None = None
     enable_lakeview: bool = True
     allow_mcp_servers: list[str] = field(default_factory=list)
+    multi_agent: dict[str, Any] = field(default_factory=dict)
 
     def __init__(self, config_or_config_file: str | dict = "trae_config.json"):  # pyright: ignore[reportMissingTypeArgument, reportUnknownParameterType]
         # Accept either file path or direct config dict
@@ -103,6 +104,7 @@ class LegacyConfig:
             k: MCPServerConfig(**v) for k, v in self._config.get("mcp_servers", {}).items()
         }
         self.allow_mcp_servers = self._config.get("allow_mcp_servers", [])
+        self.multi_agent = self._config.get("multi_agent", {})
 
         if len(self._config.get("model_providers", [])) == 0:
             self.model_providers = {

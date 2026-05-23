@@ -5,8 +5,9 @@
 
 import contextlib
 import os
+import time
 from abc import ABC, abstractmethod
-from typing import Union
+from typing import TYPE_CHECKING, Union
 
 from trae_agent.agent.agent_basics import AgentExecution, AgentState, AgentStep, AgentStepState
 from trae_agent.agent.docker_manager import DockerManager
@@ -19,6 +20,9 @@ from trae_agent.utils.config import AgentConfig, ModelConfig
 from trae_agent.utils.llm_clients.llm_basics import LLMMessage, LLMResponse
 from trae_agent.utils.llm_clients.llm_client import LLMClient
 from trae_agent.utils.trajectory_recorder import TrajectoryRecorder
+
+if TYPE_CHECKING:
+    from trae_agent.agent.runtime import CoordinatorRuntime, WorkerRuntime
 
 
 class BaseAgent(ABC):
@@ -35,6 +39,7 @@ class BaseAgent(ABC):
             docker_config: Configuration for running in a Docker environment.
         """
         self._llm_client = LLMClient(agent_config.model)
+        self._agent_config = agent_config
         self._model_config = agent_config.model
         self._max_steps = agent_config.max_steps
         self._initial_messages: list[LLMMessage] = []
@@ -145,43 +150,20 @@ class BaseAgent(ABC):
         pass
 
     async def execute_task(self) -> AgentExecution:
-        """Execute a task using the agent."""
-        import time
-
+        """Execute a task using the configured runtime."""
         if self.docker_manager:
             self.docker_manager.start()
 
         start_time = time.time()
-        execution = AgentExecution(task=self._task, steps=[])
-        step: AgentStep | None = None
-
         try:
-            messages = self._initial_messages
-            step_number = 1
-            execution.agent_state = AgentState.RUNNING
-
-            while step_number <= self._max_steps:
-                step = AgentStep(step_number=step_number, state=AgentStepState.THINKING)
-                try:
-                    messages = await self._run_llm_step(step, messages, execution)
-                    await self._finalize_step(
-                        step, messages, execution
-                    )  # record trajectory for this step and update the CLI console
-                    if execution.agent_state == AgentState.COMPLETED:
-                        break
-                    step_number += 1
-                except Exception as error:
-                    execution.agent_state = AgentState.ERROR
-                    step.state = AgentStepState.ERROR
-                    step.error = str(error)
-                    await self._finalize_step(step, messages, execution)
-                    break
-            if step_number > self._max_steps and not execution.success:
-                execution.final_result = "Task execution exceeded maximum steps without completion."
-                execution.agent_state = AgentState.ERROR
-
+            execution = await self.create_runtime().execute()
         except Exception as e:
-            execution.final_result = f"Agent execution failed: {str(e)}"
+            execution = AgentExecution(
+                task=self._task,
+                steps=[],
+                final_result=f"Agent execution failed: {str(e)}",
+                agent_state=AgentState.ERROR,
+            )
 
         finally:
             if self.docker_manager and not self.docker_keep:
@@ -196,8 +178,33 @@ class BaseAgent(ABC):
         with contextlib.suppress(Exception):
             await self.cleanup_mcp_clients()
 
-        self._update_cli_console(step, execution)
+        self._update_cli_console(execution.steps[-1] if execution.steps else None, execution)
         return execution
+
+    async def execute_step(
+        self,
+        step_number: int,
+        messages: list[LLMMessage],
+        execution: AgentExecution,
+    ) -> tuple[AgentStep, list[LLMMessage]]:
+        """Execute one agent step so runtimes can control scheduling."""
+        step = AgentStep(step_number=step_number, state=AgentStepState.THINKING)
+        try:
+            next_messages = await self._run_llm_step(step, messages, execution)
+            await self._finalize_step(step, next_messages, execution)
+            return step, next_messages
+        except Exception as error:
+            execution.agent_state = AgentState.ERROR
+            step.state = AgentStepState.ERROR
+            step.error = str(error)
+            await self._finalize_step(step, messages, execution)
+            return step, messages
+
+    def create_runtime(self) -> "WorkerRuntime | CoordinatorRuntime":
+        """Create the runtime used to execute the task."""
+        from trae_agent.agent.runtime import WorkerRuntime
+
+        return WorkerRuntime(self)
 
     async def _close_tools(self):
         """Release tool resources, mainly about BashTool object."""

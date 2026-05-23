@@ -1,7 +1,7 @@
 # Copyright (c) 2025 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 from trae_agent.tools.base import ToolCall, ToolResult
@@ -79,6 +79,7 @@ class AgentExecution:
     total_tokens: LLMUsage | None = None
     execution_time: float = 0.0
     agent_state: AgentState = AgentState.IDLE
+    metadata: dict[str, object] = field(default_factory=dict)
 
     def __repr__(self) -> str:
         return f"<AgentExecution task={self.task!r} steps={len(self.steps)} success={self.success}>"

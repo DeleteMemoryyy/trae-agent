@@ -3,6 +3,17 @@ agents:
         enable_lakeview: true
         model: trae_agent_model
         max_steps: 200
+        multi_agent:
+            enabled: false
+            max_parallel_workers: 1
+            budget:
+                max_tokens: 12000
+                max_tool_calls: 24
+                max_wall_time_seconds: 1800
+                max_files_touched: 20
+            isolation:
+                strategy: git_worktree
+                fallback_strategy: directory_sandbox
         tools:
             - bash
             - str_replace_based_edit_tool

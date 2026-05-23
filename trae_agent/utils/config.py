@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import yaml
 
 from trae_agent.utils.legacy_config import LegacyConfig
+from trae_agent.utils.multi_agent import IsolationStrategy, WorkerBudget
 
 
 class ConfigError(Exception):
@@ -143,6 +144,67 @@ class MCPServerConfig:
 
 
 @dataclass
+class MultiAgentIsolationConfig:
+    strategy: IsolationStrategy = IsolationStrategy.GIT_WORKTREE
+    fallback_strategy: IsolationStrategy = IsolationStrategy.DIRECTORY_SANDBOX
+
+
+@dataclass
+class MultiAgentConfig:
+    enabled: bool = False
+    max_parallel_workers: int = 1
+    budget: WorkerBudget = field(default_factory=WorkerBudget)
+    isolation: MultiAgentIsolationConfig = field(default_factory=MultiAgentIsolationConfig)
+
+
+def _parse_isolation_strategy(value: str | None, field_name: str) -> IsolationStrategy:
+    if value is None:
+        raise ConfigError(f"{field_name} should not be None")
+    try:
+        return IsolationStrategy(value)
+    except ValueError as error:
+        raise ConfigError(f"Unsupported isolation strategy: {value}") from error
+
+
+def parse_multi_agent_config(raw_config: dict | None) -> MultiAgentConfig:
+    if raw_config is None:
+        return MultiAgentConfig()
+
+    budget_config = raw_config.get("budget", {})
+    isolation_config = raw_config.get("isolation", {})
+
+    max_parallel_workers = int(raw_config.get("max_parallel_workers", 1))
+    if max_parallel_workers < 1:
+        raise ConfigError("multi_agent.max_parallel_workers should be greater than 0")
+
+    budget = WorkerBudget(
+        max_tokens=budget_config.get("max_tokens"),
+        max_tool_calls=budget_config.get("max_tool_calls"),
+        max_wall_time_seconds=budget_config.get("max_wall_time_seconds"),
+        max_files_touched=budget_config.get("max_files_touched"),
+    )
+    isolation = MultiAgentIsolationConfig(
+        strategy=_parse_isolation_strategy(
+            isolation_config.get("strategy", IsolationStrategy.GIT_WORKTREE.value),
+            "multi_agent.isolation.strategy",
+        ),
+        fallback_strategy=_parse_isolation_strategy(
+            isolation_config.get(
+                "fallback_strategy",
+                IsolationStrategy.DIRECTORY_SANDBOX.value,
+            ),
+            "multi_agent.isolation.fallback_strategy",
+        ),
+    )
+    return MultiAgentConfig(
+        enabled=bool(raw_config.get("enabled", False)),
+        max_parallel_workers=max_parallel_workers,
+        budget=budget,
+        isolation=isolation,
+    )
+
+
+@dataclass
 class AgentConfig:
     """
     Base class for agent configurations.
@@ -162,6 +224,7 @@ class TraeAgentConfig(AgentConfig):
     """
 
     enable_lakeview: bool = True
+    multi_agent: MultiAgentConfig = field(default_factory=MultiAgentConfig)
     tools: list[str] = field(
         default_factory=lambda: [
             "bash",
@@ -284,8 +347,14 @@ class Config:
                     raise ConfigError(f"Model {agent_model_name} not found") from e
                 match agent_name:
                     case "trae_agent":
-                        trae_agent_config = TraeAgentConfig(
+                        parsed_agent_config = {
                             **agent_config,
+                            "multi_agent": parse_multi_agent_config(
+                                agent_config.get("multi_agent", None)
+                            ),
+                        }
+                        trae_agent_config = TraeAgentConfig(
+                            **parsed_agent_config,
                             mcp_servers_config=mcp_servers_config,
                             allow_mcp_servers=allow_mcp_servers,
                         )
@@ -370,6 +439,7 @@ class Config:
             model=model_config,
             allow_mcp_servers=legacy_config.allow_mcp_servers,
             mcp_servers_config=mcp_servers_config,
+            multi_agent=parse_multi_agent_config(legacy_config.multi_agent),
         )
 
         if trae_agent_config.enable_lakeview:

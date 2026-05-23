@@ -7,7 +7,11 @@ import json
 from typing import override
 
 import anthropic
-from anthropic.types.tool_union_param import TextEditor20250429
+
+try:
+    from anthropic.types.tool_union_param import ToolTextEditor20250429Param as TextEditorToolParam
+except ImportError:
+    from anthropic.types.tool_union_param import TextEditor20250429 as TextEditorToolParam
 
 from trae_agent.tools.base import Tool, ToolCall, ToolResult
 from trae_agent.utils.config import ModelConfig
@@ -75,7 +79,7 @@ class AnthropicClient(BaseLLMClient):
             for tool in tools:
                 if tool.name == "str_replace_based_edit_tool":
                     tool_schemas.append(
-                        TextEditor20250429(
+                        TextEditorToolParam(
                             name="str_replace_based_edit_tool",
                             type="text_editor_20250429",
                         )

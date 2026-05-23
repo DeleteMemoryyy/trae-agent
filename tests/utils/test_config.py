@@ -4,10 +4,11 @@
 import unittest
 from unittest.mock import patch
 
-from trae_agent.utils.config import Config, ModelConfig, ModelProvider
+from trae_agent.utils.config import Config, ConfigError, ModelConfig, ModelProvider
 from trae_agent.utils.legacy_config import LegacyConfig
 from trae_agent.utils.llm_clients.anthropic_client import AnthropicClient
 from trae_agent.utils.llm_clients.openai_client import OpenAIClient
+from trae_agent.utils.multi_agent import IsolationStrategy
 
 
 class TestConfigBaseURL(unittest.TestCase):
@@ -230,6 +231,211 @@ class TestLakeviewConfig(unittest.TestCase):
         config = Config.create_from_legacy_config(legacy_config=LegacyConfig(config_data))
 
         self.assertEqual(config.trae_agent.mcp_servers_config, {})
+
+
+class TestMultiAgentConfig(unittest.TestCase):
+    def get_yaml_config(self) -> str:
+        return """
+model_providers:
+  anthropic:
+    api_key: test-api-key
+    provider: anthropic
+models:
+  trae_agent_model:
+    model_provider: anthropic
+    model: claude-sonnet-4-20250514
+    max_tokens: 4096
+    temperature: 0.5
+    top_p: 1
+    top_k: 0
+    max_retries: 10
+    parallel_tool_calls: true
+lakeview:
+  model: trae_agent_model
+agents:
+  trae_agent:
+    enable_lakeview: true
+    model: trae_agent_model
+    max_steps: 20
+    multi_agent:
+      enabled: true
+      max_parallel_workers: 3
+      budget:
+        max_tokens: 12000
+        max_tool_calls: 24
+        max_wall_time_seconds: 900
+        max_files_touched: 12
+      isolation:
+        strategy: git_worktree
+        fallback_strategy: directory_sandbox
+"""
+
+    def test_parse_multi_agent_yaml_config(self):
+        config = Config.create(config_string=self.get_yaml_config())
+
+        self.assertIsNotNone(config.trae_agent)
+        assert config.trae_agent is not None
+        self.assertTrue(config.trae_agent.multi_agent.enabled)
+        self.assertEqual(config.trae_agent.multi_agent.max_parallel_workers, 3)
+        self.assertEqual(config.trae_agent.multi_agent.budget.max_tokens, 12000)
+        self.assertEqual(config.trae_agent.multi_agent.budget.max_tool_calls, 24)
+        self.assertEqual(config.trae_agent.multi_agent.budget.max_wall_time_seconds, 900)
+        self.assertEqual(config.trae_agent.multi_agent.budget.max_files_touched, 12)
+        self.assertEqual(
+            config.trae_agent.multi_agent.isolation.strategy,
+            IsolationStrategy.GIT_WORKTREE,
+        )
+        self.assertEqual(
+            config.trae_agent.multi_agent.isolation.fallback_strategy,
+            IsolationStrategy.DIRECTORY_SANDBOX,
+        )
+
+    def test_multi_agent_defaults_remain_backward_compatible(self):
+        config = Config.create(
+            config_string="""
+model_providers:
+  anthropic:
+    api_key: test-api-key
+    provider: anthropic
+models:
+  trae_agent_model:
+    model_provider: anthropic
+    model: claude-sonnet-4-20250514
+    max_tokens: 4096
+    temperature: 0.5
+    top_p: 1
+    top_k: 0
+    max_retries: 10
+    parallel_tool_calls: true
+lakeview:
+  model: trae_agent_model
+agents:
+  trae_agent:
+    enable_lakeview: true
+    model: trae_agent_model
+    max_steps: 20
+"""
+        )
+
+        self.assertIsNotNone(config.trae_agent)
+        assert config.trae_agent is not None
+        self.assertFalse(config.trae_agent.multi_agent.enabled)
+        self.assertEqual(config.trae_agent.multi_agent.max_parallel_workers, 1)
+        self.assertFalse(config.trae_agent.multi_agent.budget.has_any_limit())
+        self.assertEqual(
+            config.trae_agent.multi_agent.isolation.strategy,
+            IsolationStrategy.GIT_WORKTREE,
+        )
+
+    def test_parse_multi_agent_legacy_config(self):
+        config = Config.create_from_legacy_config(
+            legacy_config=LegacyConfig(
+                {
+                    "default_provider": "anthropic",
+                    "model_providers": {
+                        "anthropic": {
+                            "api_key": "anthropic-key",
+                            "model": "claude-model",
+                            "max_tokens": 4096,
+                            "temperature": 0.5,
+                            "top_p": 1,
+                            "top_k": 0,
+                            "max_retries": 10,
+                        }
+                    },
+                    "multi_agent": {
+                        "enabled": True,
+                        "max_parallel_workers": 2,
+                        "budget": {
+                            "max_tokens": 6000,
+                            "max_tool_calls": 8,
+                        },
+                        "isolation": {
+                            "strategy": "directory_sandbox",
+                            "fallback_strategy": "patch",
+                        },
+                    },
+                }
+            )
+        )
+
+        self.assertIsNotNone(config.trae_agent)
+        assert config.trae_agent is not None
+        self.assertTrue(config.trae_agent.multi_agent.enabled)
+        self.assertEqual(config.trae_agent.multi_agent.max_parallel_workers, 2)
+        self.assertEqual(config.trae_agent.multi_agent.budget.max_tokens, 6000)
+        self.assertEqual(config.trae_agent.multi_agent.budget.max_tool_calls, 8)
+        self.assertEqual(
+            config.trae_agent.multi_agent.isolation.strategy,
+            IsolationStrategy.DIRECTORY_SANDBOX,
+        )
+        self.assertEqual(
+            config.trae_agent.multi_agent.isolation.fallback_strategy,
+            IsolationStrategy.PATCH,
+        )
+
+    def test_invalid_multi_agent_parallelism_raises(self):
+        with self.assertRaises(ConfigError):
+            Config.create(
+                config_string="""
+model_providers:
+  anthropic:
+    api_key: test-api-key
+    provider: anthropic
+models:
+  trae_agent_model:
+    model_provider: anthropic
+    model: claude-sonnet-4-20250514
+    max_tokens: 4096
+    temperature: 0.5
+    top_p: 1
+    top_k: 0
+    max_retries: 10
+    parallel_tool_calls: true
+lakeview:
+  model: trae_agent_model
+agents:
+  trae_agent:
+    enable_lakeview: true
+    model: trae_agent_model
+    max_steps: 20
+    multi_agent:
+      enabled: true
+      max_parallel_workers: 0
+"""
+            )
+
+    def test_invalid_multi_agent_isolation_strategy_raises(self):
+        with self.assertRaises(ConfigError):
+            Config.create(
+                config_string="""
+model_providers:
+  anthropic:
+    api_key: test-api-key
+    provider: anthropic
+models:
+  trae_agent_model:
+    model_provider: anthropic
+    model: claude-sonnet-4-20250514
+    max_tokens: 4096
+    temperature: 0.5
+    top_p: 1
+    top_k: 0
+    max_retries: 10
+    parallel_tool_calls: true
+lakeview:
+  model: trae_agent_model
+agents:
+  trae_agent:
+    enable_lakeview: true
+    model: trae_agent_model
+    max_steps: 20
+    multi_agent:
+      enabled: true
+      isolation:
+        strategy: unsupported
+"""
+            )
 
 
 if __name__ == "__main__":
