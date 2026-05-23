@@ -4,11 +4,15 @@
 """Coordinator Agent for planning and scheduling tasks."""
 
 import asyncio
-from typing import override
+import contextlib
 import json
+import os
+import subprocess
+from pathlib import Path
+from typing import override
 
 from trae_agent.agent.base_agent import BaseAgent
-from trae_agent.agent.task_board import TaskBoard, Task, TaskStatus, WorkerResult
+from trae_agent.agent.task_board import Task, TaskArtifacts, TaskBoard, TaskStatus
 from trae_agent.agent.worker import WorkerAgent
 from trae_agent.utils.config import TraeAgentConfig
 from trae_agent.utils.llm_clients.llm_basics import LLMMessage
@@ -77,19 +81,56 @@ class CoordinatorAgent(BaseAgent):
 
     def _merge_gate(self, task: Task) -> bool:
         """Merge Gate: Validates if the task's artifacts meet the requirements before merging."""
-        # Simulated Merge Gate
-        # In a real implementation, we would run tests/linting on the worker's branch/worktree
-        import subprocess
-        
-        # Check if there is evidence
         if not task.artifacts or not task.artifacts.diff:
+            self.task_board.update_artifacts(
+                task.id,
+                TaskArtifacts(test_report="Merge gate skipped: worker did not produce a git diff."),
+            )
             return False
-            
-        # Example validation: running pytest (mocked here)
-        # result = subprocess.run(["pytest"], cwd=task.artifacts.worktree_path)
-        # return result.returncode == 0
-        
-        return True # For demonstration, assume passed
+
+        worktree_path = task.artifacts.worktree_path
+        if not worktree_path or not os.path.isdir(worktree_path):
+            self.task_board.update_artifacts(
+                task.id,
+                TaskArtifacts(
+                    test_report="Merge gate failed: worker worktree is missing or no longer accessible."
+                ),
+            )
+            return False
+
+        commands = self._get_validation_commands()
+        report_chunks: list[str] = []
+        passed = True
+
+        for command in commands:
+            try:
+                result = subprocess.run(
+                    command,
+                    cwd=worktree_path,
+                    shell=True,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                chunk = "\n".join(
+                    [
+                        f"$ {command}",
+                        f"[exit_code={result.returncode}]",
+                        result.stdout.strip(),
+                        result.stderr.strip(),
+                    ]
+                ).strip()
+                report_chunks.append(chunk)
+                passed = passed and result.returncode == 0
+            except subprocess.TimeoutExpired as error:
+                report_chunks.append(f"$ {command}\n[TIMEOUT]\n{error}")
+                passed = False
+
+        report = "\n\n".join(report_chunks)
+        self._write_test_report_file(worktree_path, report)
+        self.task_board.update_artifacts(task.id, TaskArtifacts(test_report=report))
+        return passed
 
     @override
     async def execute_task(self):
@@ -125,18 +166,18 @@ class CoordinatorAgent(BaseAgent):
                     
                     # Apply budget configuration
                     worker.budget = {
-                        "max_wall_time": 300, # 5 minutes
+                        "max_wall_time": 300,  # 5 minutes
                         "max_tokens": 10000,
-                        "max_tool_calls": 20
+                        "max_tool_calls": 20,
                     }
-                    
+
                     worker.assign_task(task, self.extra_args)
                     worker_tasks.append(self._run_worker_task(worker))
-                    
+
                 # Run workers in parallel
                 await asyncio.gather(*worker_tasks)
-                
-            # Synthesize Phase (Merge Gate Simulation)
+
+            # Synthesize Phase (Merge Gate)
             if self.task_board.any_needs_review():
                 for t in self.task_board.get_all_tasks():
                     if t.status == TaskStatus.NEEDS_REVIEW:
@@ -144,22 +185,24 @@ class CoordinatorAgent(BaseAgent):
                             self.task_board.update_status(t.id, TaskStatus.DONE)
                         else:
                             self.task_board.update_status(t.id, TaskStatus.FAILED)
-                        
+                        self._cleanup_task_worktree(t)
+
             # Check for timeout or budget (simplified)
             if time.time() - start_time > 600:
                 # Fallback to degradation or fail fast
                 for t in self.task_board.get_all_tasks():
                     if t.status not in [TaskStatus.DONE, TaskStatus.FAILED]:
                         self.task_board.update_status(t.id, TaskStatus.FAILED)
+                    self._cleanup_task_worktree(t)
                 break
-                
+
             await asyncio.sleep(1)
-            
+
         # Synthesize final answer
         final_summary = "Multi-Agent Execution Completed.\nTasks Done:\n"
         for t in self.task_board.get_all_tasks():
             final_summary += f"- {t.title}: {t.status.value}\n"
-            
+
         from trae_agent.agent.agent_basics import AgentExecution, AgentState
         execution_result = AgentExecution(task=self._task, steps=[])
         execution_result.success = True
@@ -169,15 +212,57 @@ class CoordinatorAgent(BaseAgent):
 
     async def _run_worker_task(self, worker: WorkerAgent):
         """Execute a worker and collect its result."""
-        try:
-            execution = await worker.execute_task()
-            last_response = execution.steps[-1].llm_response if execution.steps else None
-            git_diff = "" # Simulated git diff
-            worker_result = worker.generate_worker_result(last_response, git_diff)
-            self.task_board.apply_result(worker_result)
-        finally:
-            # Always clean up the worktree
-            worker.cleanup_worktree()
+        execution = await worker.execute_task()
+        git_diff = worker.get_git_diff()
+        worker_result = worker.generate_worker_result(execution, git_diff)
+        self.task_board.apply_result(worker_result)
+
+    def _get_validation_commands(self) -> list[str]:
+        raw_commands = (
+            self.extra_args.get("validation_commands")
+            or self.extra_args.get("validation_command")
+            or self.extra_args.get("test_command")
+        )
+        if not raw_commands:
+            return ["pytest"]
+
+        raw_commands = raw_commands.strip()
+        with contextlib.suppress(json.JSONDecodeError):
+            parsed_commands = json.loads(raw_commands)
+            if isinstance(parsed_commands, list):
+                return [str(command).strip() for command in parsed_commands if str(command).strip()]
+
+        return [line.strip() for line in raw_commands.splitlines() if line.strip()]
+
+    def _write_test_report_file(self, worktree_path: str, report: str):
+        artifacts_dir = Path(worktree_path) / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        (artifacts_dir / "test_report.txt").write_text(report, encoding="utf-8")
+
+    def _cleanup_task_worktree(self, task: Task):
+        worktree_path = task.artifacts.worktree_path
+        if not worktree_path:
+            return
+
+        repo_path = self.extra_args.get("project_path", worktree_path)
+        branch = task.artifacts.branch
+        with contextlib.suppress(subprocess.CalledProcessError):
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", worktree_path],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        if branch:
+            with contextlib.suppress(subprocess.CalledProcessError):
+                subprocess.run(
+                    ["git", "branch", "-D", branch],
+                    cwd=repo_path,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
 
     @override
     async def cleanup_mcp_clients(self) -> None:

@@ -3,13 +3,27 @@
 
 """Worker Agent for executing individual tasks."""
 
+import contextlib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
 from typing import override
-import json
 
+from trae_agent.agent.agent_basics import AgentExecution, AgentState
 from trae_agent.agent.base_agent import BaseAgent
-from trae_agent.agent.task_board import Task, WorkerResult, WorkerResultDiff, WorkerResultEvidence
+from trae_agent.agent.task_board import (
+    Task,
+    TaskArtifacts,
+    WorkerResult,
+    WorkerResultDiff,
+    WorkerResultEvidence,
+)
+from trae_agent.tools.base import ToolCall, ToolResult
 from trae_agent.utils.config import TraeAgentConfig
-from trae_agent.utils.llm_clients.llm_basics import LLMMessage, LLMResponse
+from trae_agent.utils.llm_clients.llm_basics import LLMMessage
 
 
 class WorkerAgent(BaseAgent):
@@ -27,40 +41,42 @@ class WorkerAgent(BaseAgent):
         )
         self.worker_id = worker_id
         self._current_task: Task | None = None
+        self.repo_path: str = ""
         self.project_path: str = ""
+        self.worktree_path: str | None = None
+        self.branch_name: str | None = None
         self.budget = {
             "max_wall_time": 300,
             "max_tokens": 8000,
-            "max_tool_calls": 20
+            "max_tool_calls": 20,
         }
 
     @override
     async def execute_task(self):
         """Execute task with budget constraints."""
         import asyncio
-        import time
-        
-        start_time = time.time()
-        
+
         try:
             # Wrap execution with a timeout based on budget
             execution = await asyncio.wait_for(
                 super().execute_task(),
-                timeout=self.budget.get("max_wall_time", 300)
+                timeout=self.budget.get("max_wall_time", 300),
             )
-            
+
             # Simple token/tool budget check (could be enforced during step execution)
-            if execution.total_tokens and execution.total_tokens.total_tokens > self.budget.get("max_tokens", 8000):
+            total_tokens = 0
+            if execution.total_tokens:
+                total_tokens = execution.total_tokens.input_tokens + execution.total_tokens.output_tokens
+            if total_tokens > self.budget.get("max_tokens", 8000):
                 execution.success = False
                 execution.final_result = "Failed: Exceeded token budget"
-                
+
             if len(execution.steps) > self.budget.get("max_tool_calls", 20):
                 execution.success = False
                 execution.final_result = "Failed: Exceeded tool calls budget"
-                
+
             return execution
         except asyncio.TimeoutError:
-            from trae_agent.agent.agent_basics import AgentExecution, AgentState
             execution = AgentExecution(task=self._task, steps=[])
             execution.success = False
             execution.agent_state = AgentState.ERROR
@@ -81,8 +97,9 @@ class WorkerAgent(BaseAgent):
         """Assign a specific task from the Task Board to this worker."""
         self._current_task = task
         self._task = f"Task: {task.title}\nDescription: {task.description}"
-        self.project_path = extra_args.get("project_path", "")
-        
+        self.repo_path = extra_args.get("project_path", "")
+        self.project_path = self.repo_path
+
         # Prepare Git Worktree Isolation
         self._prepare_worktree()
 
@@ -100,62 +117,183 @@ class WorkerAgent(BaseAgent):
 
     def _prepare_worktree(self):
         """Prepare a separate git worktree for this worker."""
-        import subprocess
-        import os
-        if not self.project_path or not os.path.exists(os.path.join(self.project_path, ".git")):
+        if not self.repo_path or not self._current_task:
             return
-            
-        branch_name = f"worker/{self.worker_id}/{self._current_task.id}"
-        worktree_path = os.path.join(self.project_path, "..", f"worktree_{self.worker_id}_{self._current_task.id}")
-        
+
         try:
-            # Create a new branch and worktree
-            subprocess.run(["git", "worktree", "add", "-b", branch_name, worktree_path], cwd=self.project_path, check=True)
-            self.project_path = worktree_path # Update project path to the isolated worktree
+            repo_root = subprocess.check_output(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=self.repo_path,
+                text=True,
+            ).strip()
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            return
+
+        self.repo_path = repo_root
+        branch_suffix = uuid.uuid4().hex[:8]
+        self.branch_name = f"worker/{self.worker_id}/{self._current_task.id}-{branch_suffix}"
+        self.worktree_path = os.path.join(
+            tempfile.gettempdir(),
+            f"trae_agent_{self.worker_id}_{self._current_task.id}_{branch_suffix}",
+        )
+
+        if os.path.exists(self.worktree_path):
+            shutil.rmtree(self.worktree_path, ignore_errors=True)
+
+        try:
+            subprocess.run(
+                ["git", "worktree", "add", "-b", self.branch_name, self.worktree_path, "HEAD"],
+                cwd=self.repo_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.project_path = self.worktree_path
         except subprocess.CalledProcessError:
-            pass
+            self.worktree_path = None
+            self.branch_name = None
 
     def cleanup_worktree(self):
         """Clean up the worktree after the task is done."""
-        import subprocess
-        import os
-        if not self.project_path or not "worktree_" in self.project_path:
+        if not self.repo_path or not self.worktree_path:
             return
-            
+
         try:
-            # Remove worktree
-            subprocess.run(["git", "worktree", "remove", "-f", self.project_path], cwd=os.path.dirname(self.project_path), check=True)
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", self.worktree_path],
+                cwd=self.repo_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
         except subprocess.CalledProcessError:
             pass
+        finally:
+            if self.branch_name:
+                with contextlib.suppress(subprocess.CalledProcessError):
+                    subprocess.run(
+                        ["git", "branch", "-D", self.branch_name],
+                        cwd=self.repo_path,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+            self.worktree_path = None
+            self.branch_name = None
+            self.project_path = self.repo_path
 
-    def generate_worker_result(self, llm_response: LLMResponse | None, git_diff: str) -> WorkerResult:
-        """Parse LLM output and git diff to generate a structured WorkerResult."""
-        content = "Task execution completed."
-        if llm_response and llm_response.content:
-            content = llm_response.content
+    def get_git_diff(self) -> str:
+        """Get the actual git diff from the worker's project path."""
+        if not self.project_path or not os.path.isdir(self.project_path):
+            return ""
 
-        # Generate a branch name representing this worker's isolated space
-        branch_name = f"worker/{self.worker_id}/{self._current_task.id}" if self._current_task else "unknown"
-        
-        diff = WorkerResultDiff(
-            branch=branch_name,
-            files_changed=len(git_diff.splitlines()) if git_diff else 0
+        try:
+            return subprocess.check_output(
+                ["git", "--no-pager", "diff", "--binary"],
+                cwd=self.project_path,
+                text=True,
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            return ""
+
+    def get_changed_files_count(self) -> int:
+        """Get the number of changed files in the worker's project path."""
+        if not self.project_path or not os.path.isdir(self.project_path):
+            return 0
+
+        try:
+            output = subprocess.check_output(
+                ["git", "--no-pager", "diff", "--name-only"],
+                cwd=self.project_path,
+                text=True,
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            return 0
+
+        return len([line for line in output.splitlines() if line.strip()])
+
+    def generate_worker_result(self, execution: AgentExecution, git_diff: str) -> WorkerResult:
+        """Parse execution output and git diff to generate a structured WorkerResult."""
+        content = execution.final_result or "Task execution completed."
+        evidence, test_report = self._collect_evidence(execution)
+        artifacts = TaskArtifacts(
+            worktree_path=self.worktree_path,
+            branch=self.branch_name,
+            diff=git_diff,
+            test_report=test_report,
+            evidence=evidence,
         )
-        
-        evidence = WorkerResultEvidence(
-            commands=["simulated_test_cmd"],
-            outputs=["Simulated output: PASS"]
+
+        diff = WorkerResultDiff(
+            branch=self.branch_name,
+            files_changed=self.get_changed_files_count(),
+            patch=git_diff,
         )
 
         return WorkerResult(
             task_id=self._current_task.id if self._current_task else "unknown",
             worker_id=self.worker_id,
-            status="completed",
+            status="completed" if execution.success else "failed",
             summary=[content],
             evidence=evidence,
             diff=diff,
-            risks_or_notes=[]
+            artifacts=artifacts,
+            risks_or_notes=[],
         )
+
+    def _collect_evidence(self, execution: AgentExecution) -> tuple[WorkerResultEvidence, str]:
+        commands: list[str] = []
+        outputs: list[str] = []
+        test_chunks: list[str] = []
+
+        for step in execution.steps:
+            for tool_call, tool_result in self._iter_bash_records(step.tool_calls, step.tool_results):
+                command = str(tool_call.arguments.get("command", "")).strip()
+                output = self._format_tool_output(tool_result)
+                commands.append(command)
+                outputs.append(output)
+                if self._looks_like_test_command(command):
+                    test_chunks.append(self._build_test_chunk(command, tool_result, output))
+
+        evidence = WorkerResultEvidence(commands=commands, outputs=outputs)
+        if test_chunks:
+            return evidence, "\n\n".join(test_chunks)
+        if commands:
+            return evidence, "No explicit verification command detected during worker execution."
+        return evidence, "Worker did not record any bash command output."
+
+    def _iter_bash_records(
+        self,
+        tool_calls: list[ToolCall] | None,
+        tool_results: list[ToolResult] | None,
+    ) -> list[tuple[ToolCall, ToolResult]]:
+        if not tool_calls or not tool_results:
+            return []
+
+        bash_records: list[tuple[ToolCall, ToolResult]] = []
+        for index, tool_call in enumerate(tool_calls):
+            normalized_name = tool_call.name.lower().replace("_", "")
+            if normalized_name != "bash" or index >= len(tool_results):
+                continue
+            bash_records.append((tool_call, tool_results[index]))
+        return bash_records
+
+    def _format_tool_output(self, tool_result: ToolResult) -> str:
+        chunks = [chunk for chunk in [tool_result.result, tool_result.error] if chunk]
+        return "\n".join(chunks).strip()
+
+    def _looks_like_test_command(self, command: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(pytest|python\s+-m\s+pytest|python\s+-m\s+unittest|tox|nox|make test|"
+                r"npm test|pnpm test|yarn test|go test|cargo test)\b",
+                command,
+            )
+        )
+
+    def _build_test_chunk(self, command: str, tool_result: ToolResult, output: str) -> str:
+        status = "PASS" if tool_result.success else "FAIL"
+        return f"$ {command}\n[{status}]\n{output}".strip()
 
     @override
     async def cleanup_mcp_clients(self) -> None:

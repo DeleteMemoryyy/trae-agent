@@ -4,3 +4,6 @@
 - [x] 多 Worker 能够基于隔离的 Git branch/worktree 并行工作互不干扰。
 - [x] 只有通过自动化测试（Merge Gate）的任务代码才会被合并到主干。
 - [x] 预算控制机制生效，超预算时能正确中断任务并进入失败或降级流程。
+- [x] Worker 返回的 evidence、diff、worktree_path、branch 均来自真实执行结果而非模拟值。
+- [x] Merge Gate 会执行真实验证命令并将测试报告写回任务 artifacts 与工作区文件。
+- [x] 多代理关键链路通过 `pytest` 与 `ruff` 独立验证，且新增时间戳实现不再触发 UTC 弃用告警。

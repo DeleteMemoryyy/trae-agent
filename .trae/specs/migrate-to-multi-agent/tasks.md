@@ -12,3 +12,14 @@
 - [x] Task 4: 实现 Merge Gate 与预算控制
   - [x] SubTask 4.1: 实现测试和静态检查的合并门禁
   - [x] SubTask 4.2: 增加 Worker 执行预算（Token、时间、工具调用次数）与超时降级机制
+- [x] Task 5: 用真实执行结果替换 mock 数据
+  - [x] SubTask 5.1: 用真实 git diff 替换空 patch 占位值
+  - [x] SubTask 5.2: 用真实 bash 工具记录生成 evidence 与 test report
+  - [x] SubTask 5.3: 将 branch、worktree、diff、evidence 持久化到 Task Board
+- [x] Task 6: 补齐 Merge Gate 与验证报告
+  - [x] SubTask 6.1: 在 Worker worktree 上执行真实验证命令
+  - [x] SubTask 6.2: 将测试报告写回 artifacts 并落盘
+- [x] Task 7: 仔细验证并清理新增告警
+  - [x] SubTask 7.1: 新增多代理单测覆盖真实 artifacts、merge gate、git diff 链路
+  - [x] SubTask 7.2: 运行 pytest 与 ruff 完成独立验证
+  - [x] SubTask 7.3: 将时间戳改为 timezone-aware UTC，消除弃用告警
